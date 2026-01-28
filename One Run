@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# Solutionz INC RMM Agent All-in-One Setup (Linux)
+# System Admin: Seneathia Williams
+# Last Updated: 2026-01-27
+# Description: Performs setup, configuration, and connectivity checks
+#
+# Purpose:
+#   Single-entry installer that:
+#     1) installs/repairs the local Solutionz RMM engine + auto-resume systemd service
+#     2) runs the engine immediately (no reboots or manual “corrective blocks” required)
+#
+# Recommended run method (single paste):
+#   wget -qO- https://raw.githubusercontent.com/SLZEngineering/domotz-setup/main/rmm_domotz_full_run_dd_v1.sh | sudo bash
+
+set -euo pipefail
+
+SERVICE_NAME="solutionz-rmm-resume.service"
+ENGINE_PATH="/usr/local/sbin/solutionz_rmm_engine.sh"
+
+STATE_ROOT="/var/lib/solutionz_rmm"
+STATE_DIR="${STATE_ROOT}/state"
+STAGE_FILE="${STATE_ROOT}/stage"
+
+LOG_DIR="/var/log/solutionz_rmm"
+LOG_FILE="${LOG_DIR}/solutionz_rmm_engine.log"
+
+RUN_DIR="/home/solz_rmm"
+
+# ---- small helpers ----
+ts() { date -u +"%Y-%m-%d %H:%M:%S"; }
+log() { echo "[$(ts)] $*"; }
+
+require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    echo "ERROR: Must run as root. Example: ... | sudo bash" >&2
+    exit 1
+  fi
+}
+
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+write_stage() {
+  mkdir -p "$STATE_ROOT"
+  echo "$1" > "$STAGE_FILE"
+}
+
+ensure_dirs() {
+  mkdir -p "$STATE_DIR" "$LOG_DIR" "$RUN_DIR"
+  chmod 700 "$STATE_ROOT" "$STATE_DIR" || true
+}
+
+# Download helper: prefers curl, falls back to wget
+fetch() {
+  local url="$1"
+  local out="$2"
+  if has_cmd curl; then
+    curl -fsSL "$url" -o "$out"
+  else
+    wget -qO "$out" "$url"
+  fi
+}
+
+# ---- install/repair local engine + systemd unit ----
+install_engine() {
+  log "Installing/repairing local engine at ${ENGINE_PATH} ..."
+  cat > "${ENGINE_PATH}" <<'ENGINE'
+#!/usr/bin/env bash
+# Solutionz INC RMM Agent All-in-One Setup (Linux)
+# System Admin: Seneathia Williams
+# Last Updated: 2026-01-27
+# Description: Performs setup, configuration, and connectivity checks
+
+set -euo pipefail
+
+SERVICE_NAME="solutionz-rmm-resume.service"
+
+STATE_ROOT="/var/lib/solutionz_rmm"
+STATE_DIR="${STATE_ROOT}/state"
+STAGE_FILE="${STATE_ROOT}/stage"
+
+LOG_DIR="/var/log/solutionz_rmm"
+LOG_FILE="${LOG_DIR}/solutionz_rmm_engine.log"
+
+RUN_DIR="/home/solz_rmm"
+
+REPO_OWNER="SLZEngineering"
+REPO_NAME="domotz-setup"
+BRANCH="main"
+
+# Use refs/heads for consistency with existing runbooks
+BASE_URL="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/refs/heads/${BRANCH}"
+
+SETUP_SCRIPT="solutionz_domotz_setup_rev2.sh"
+CONFIG_SCRIPT="rmm_config_check_dd_v1.sh"
+COLLECTOR_SCRIPT="rmm_collector_connection_check_dd_v1"
+
+ts() { date -u +"%Y-%m-%d %H:%M:%S"; }
+log() { echo "[$(ts)] $*"; }
+
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+write_stage() {
+  mkdir -p "$STATE_ROOT"
+  echo "$1" > "$STAGE_FILE"
+}
+
+touch_state() {
+  mkdir -p "$STATE_DIR"
+  touch "${STATE_DIR}/$1"
+}
+
+have_state() {
+  [[ -f "${STATE_DIR}/$1" ]]
+}
+
+ensure_dirs() {
+  mkdir -p "$STATE_DIR" "$LOG_DIR" "$RUN_DIR"
+  chmod 700 "$STATE_ROOT" "$STATE_DIR" || true
+}
+
+fetch() {
+  local url="$1"
+  local out="$2"
+  if has_cmd curl; then
+    curl -fsSL "$url" -o "$out"
+  else
+    wget -qO "$out" "$url"
+  fi
+}
+
+# Prefer not to reboot; this engine is designed to be idempotent.
+install_prereqs() {
+  if have_state "00_prereqs_done"; then
+    return
+  fi
+  write_stage "prereqs_running"
+  log "Ensuring prerequisites (wget/curl/ca-certificates) ..."
+  if has_cmd apt-get; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y wget curl ca-certificates
+  fi
+  touch_state "00_prereqs_done"
+  write_stage "prereqs_done"
+}
+
+install_domotz_snap() {
+  if have_state "10_domotz_snap_done"; then
+    return
+  fi
+  write_stage "domotz_snap_running"
+  log "Ensuring Domotz agent snap is installed ..."
+  if ! has_cmd snap; then
+    log "ERROR: snap not found. This installer expects Ubuntu with snapd."
+    exit 1
+  fi
+
+  if ! snap list 2>/dev/null | awk '{print $1}' | grep -qx "domotzpro-agent-publicstore"; then
+    log "Installing domotzpro-agent-publicstore ..."
+    snap install domotzpro-agent-publicstore
+  else
+    log "Domotz snap already installed."
+  fi
+
+  # Best-effort snap interface connections (idempotent; ignore if already connected)
+  log "Applying required snap connections (best-effort) ..."
+  set +e
+  snap connect domotzpro-agent-publicstore:firewall-control 2>/dev/null
+  snap connect domotzpro-agent-publicstore:network-control 2>/dev/null
+  snap connect domotzpro-agent-publicstore:network-manager 2>/dev/null
+  snap connect domotzpro-agent-publicstore:ppp 2>/dev/null
+  snap connect domotzpro-agent-publicstore:system-observe 2>/dev/null
+  snap connect domotzpro-agent-publicstore:hardware-observe 2>/dev/null
+  snap connect domotzpro-agent-publicstore:mount-observe 2>/dev/null
+  set -e
+
+  # Ensure tun module is available (no reboot required)
+  if [[ -w /etc/modules ]]; then
+    grep -qx "tun" /etc/modules 2>/dev/null || echo "tun" >> /etc/modules
+  fi
+  modprobe tun >/dev/null 2>&1 || true
+
+  touch_state "10_domotz_snap_done"
+  write_stage "domotz_snap_done"
+}
+
+run_solutionz_setup() {
+  if have_state "20_setup_done"; then
+    return
+  fi
+  write_stage "setup_running"
+  log "Downloading + running Solutionz setup script (${SETUP_SCRIPT}) ..."
+  cd "$RUN_DIR"
+
+  fetch "${BASE_URL}/${SETUP_SCRIPT}" "./${SETUP_SCRIPT}"
+  chmod +x "./${SETUP_SCRIPT}"
+
+  # Auto-answer the two YES prompts (safe if script doesn’t prompt; stdin will just be ignored)
+  set +e
+  printf "y\ny\n" | bash "./${SETUP_SCRIPT}"
+  rc=$?
+  set -e
+  if [[ $rc -ne 0 ]]; then
+    log "ERROR: setup script exited non-zero ($rc). See logs above."
+    exit $rc
+  fi
+
+  touch_state "20_setup_done"
+  write_stage "setup_done"
+}
+
+run_config_check() {
+  if have_state "30_config_check_done"; then
+    return
+  fi
+  write_stage "config_check_running"
+  log "Downloading + running RMM config check (${CONFIG_SCRIPT}) ..."
+  cd "$RUN_DIR"
+
+  fetch "${BASE_URL}/${CONFIG_SCRIPT}" "./${CONFIG_SCRIPT}"
+  chmod +x "./${CONFIG_SCRIPT}"
+
+  bash "./${CONFIG_SCRIPT}"
+
+  touch_state "30_config_check_done"
+  write_stage "config_check_done"
+}
+
+run_collector_check() {
+  if have_state "40_collector_check_done"; then
+    return
+  fi
+  write_stage "collector_check_running"
+  log "Downloading + running collector connectivity check (${COLLECTOR_SCRIPT}) ..."
+  cd "$RUN_DIR"
+
+  fetch "${BASE_URL}/${COLLECTOR_SCRIPT}" "./${COLLECTOR_SCRIPT}"
+  chmod +x "./${COLLECTOR_SCRIPT}" || true
+
+  bash "./${COLLECTOR_SCRIPT}"
+
+  touch_state "40_collector_check_done"
+  write_stage "collector_check_done"
+}
+
+finalize() {
+  if have_state "99_complete"; then
+    write_stage "complete"
+    return
+  fi
+
+  write_stage "finalizing"
+  log "All steps completed."
+
+  touch_state "99_complete"
+  write_stage "complete"
+
+  # Disable the auto-resume service once complete (best-effort)
+  if has_cmd systemctl; then
+    systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+  fi
+}
+
+main() {
+  ensure_dirs
+  # Capture all output to logfile + console
+  exec > >(tee -a "$LOG_FILE") 2>&1
+
+  log "==== Solutionz RMM Engine start ===="
+  log "State dir: $STATE_DIR"
+  log "Log file : $LOG_FILE"
+
+  install_prereqs
+  install_domotz_snap
+  run_solutionz_setup
+  run_config_check
+  run_collector_check
+  finalize
+
+  log "==== Solutionz RMM Engine end (stage=$(cat "$STAGE_FILE" 2>/dev/null || echo unknown)) ===="
+}
+
+main "$@"
+ENGINE
+  chmod 0755 "${ENGINE_PATH}"
+}
+
+install_systemd_unit() {
+  if ! has_cmd systemctl; then
+    log "systemctl not found; skipping systemd auto-resume setup."
+    return
+  fi
+
+  # Ensure PID 1 is systemd
+  if [[ "$(ps -p 1 -o comm= 2>/dev/null || true)" != "systemd" ]]; then
+    log "systemd is not PID1; skipping systemd unit install."
+    return
+  fi
+
+  log "Installing/repairing systemd unit ${SERVICE_NAME} ..."
+  cat > "/etc/systemd/system/${SERVICE_NAME}" <<EOF
+[Unit]
+Description=Solutionz RMM Domotz Auto-Resume
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${ENGINE_PATH}
+TimeoutStartSec=0
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable "${SERVICE_NAME}" >/dev/null
+}
+
+start_engine_now() {
+  write_stage "starting"
+  log "Starting engine..."
+  "${ENGINE_PATH}"
+}
+
+main() {
+  require_root
+  ensure_dirs
+
+  # Log wrapper actions into same log
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  log "==== Wrapper start ===="
+
+  # Stop old looping service if it exists (best-effort)
+  if has_cmd systemctl; then
+    systemctl disable --now "${SERVICE_NAME}" >/dev/null 2>&1 || true
+  fi
+
+  install_engine
+  install_systemd_unit
+
+  # Run immediately (so tech doesn't wait for reboot)
+  start_engine_now
+
+  log "==== Wrapper end (stage=$(cat "$STAGE_FILE" 2>/dev/null || echo unknown)) ===="
+}
+
+main "$@"
